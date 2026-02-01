@@ -1,0 +1,548 @@
+// PWA Install
+let deferredPrompt;
+const installPrompt = document.getElementById('installPrompt');
+const installBtn = document.getElementById('installBtn');
+
+window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    installPrompt.classList.remove('hidden');
+});
+
+installBtn.addEventListener('click', async () => {
+    if (deferredPrompt) {
+        deferredPrompt.prompt();
+        const { outcome } = await deferredPrompt.userChoice;
+        deferredPrompt = null;
+        installPrompt.classList.add('hidden');
+    }
+});
+
+function dismissInstall() {
+    installPrompt.classList.add('hidden');
+}
+
+// Service Worker Registration
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js')
+            .then(reg => console.log('SW registered'))
+            .catch(err => console.log('SW error:', err));
+    });
+}
+
+// Global Variables
+let questions = [];
+let currentQ = 0;
+let words = [];
+let currentWord = 0;
+let correct = 0;
+let wrong = 0;
+let recognition = null;
+let isRecording = false;
+
+// Page Navigation
+function showPage(num) {
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    document.getElementById('page' + num).classList.add('active');
+}
+
+// Extract Questions - Improved Algorithm
+function extractQuestions() {
+    const text = document.getElementById('textInput').value.trim();
+    
+    if (!text) {
+        showToast('⚠️ Text enter karein!', 'warning');
+        return;
+    }
+    
+    questions = [];
+    
+    // Method 1: Numbered questions (Q1, Question 1, 1., 1))
+    const patterns = [
+        /(?:Q\.?\s*\d+|Question\s*\d+)[\.:)]\s*([^Q\n]+?)(?=(?:Q\.?\s*\d+|Question\s*\d+)|$)/gis,
+        /\d+[\.:)]\s*([^0-9\n]{10,}?)(?=\d+[\.:)]|$)/gis
+    ];
+    
+    for (let pattern of patterns) {
+        const matches = [...text.matchAll(pattern)];
+        if (matches.length > 0) {
+            questions = matches.map(m => (m[1] || m[0]).trim());
+            break;
+        }
+    }
+    
+    // Method 2: Question marks
+    if (questions.length === 0) {
+        const qMarkSplit = text.split(/\?+/).filter(q => q.trim().length > 15);
+        if (qMarkSplit.length > 0) {
+            questions = qMarkSplit.map(q => q.trim() + '?');
+        }
+    }
+    
+    // Method 3: Double newlines
+    if (questions.length === 0) {
+        questions = text.split(/\n\s*\n+/).filter(q => q.trim().length > 20);
+    }
+    
+    // Method 4: Single newlines as fallback
+    if (questions.length === 0) {
+        questions = text.split(/\n+/).filter(q => q.trim().length > 20);
+    }
+    
+    if (questions.length === 0) {
+        showToast('❌ Koi question nahi mila!', 'danger');
+        return;
+    }
+    
+    // Clean questions
+    questions = questions.map(q => q.trim().replace(/^[Q\d\.:)]+\s*/, ''));
+    
+    displayQuestions();
+    showPage(2);
+    showToast(`✅ ${questions.length} questions extract huye!`, 'success');
+}
+
+// Display Questions
+function displayQuestions() {
+    const list = document.getElementById('questionsList');
+    document.getElementById('qCount').textContent = questions.length;
+    list.innerHTML = '';
+    
+    questions.forEach((q, i) => {
+        const div = document.createElement('div');
+        div.className = 'question-item';
+        div.innerHTML = `
+            <div class="q-number">Q${i + 1}</div>
+            <div class="q-text">${q.substring(0, 100)}${q.length > 100 ? '...' : ''}</div>
+        `;
+        div.onclick = () => startPractice(i);
+        list.appendChild(div);
+    });
+}
+
+// Start Practice
+function startPractice(index) {
+    currentQ = index;
+    
+    // Split words intelligently
+    words = questions[index]
+        .replace(/\s+/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 0);
+    
+    currentWord = 0;
+    correct = 0;
+    wrong = 0;
+    
+    document.getElementById('qNum').textContent = index + 1;
+    displayWords();
+    updateStats();
+    updateProgress();
+    document.getElementById('result').classList.add('hidden');
+    showPage(3);
+}
+
+// Display Words
+function displayWords() {
+    const display = document.getElementById('textDisplay');
+    display.innerHTML = words.map((w, i) => {
+        let cls = 'word';
+        if (i === currentWord) cls += ' current';
+        return `<span class="${cls}" data-i="${i}">${w}</span>`;
+    }).join(' ');
+}
+
+// Update Stats
+function updateStats() {
+    document.getElementById('correctCount').textContent = correct;
+    document.getElementById('wrongCount').textContent = wrong;
+    const total = correct + wrong;
+    const acc = total > 0 ? Math.round((correct / total) * 100) : 0;
+    document.getElementById('accuracy').textContent = acc + '%';
+}
+
+// Update Progress
+function updateProgress() {
+    const progress = (currentWord / words.length) * 100;
+    document.getElementById('progressFill').style.width = progress + '%';
+}
+
+// Speech Recognition - IMPROVED
+function startReading() {
+    if (!('webkitSpeechRecognition' in window)) {
+        showToast('❌ Browser speech recognition support nahi karta!', 'danger');
+        return;
+    }
+    
+    const SpeechRecognition = window.webkitSpeechRecognition;
+    recognition = new SpeechRecognition();
+    
+    // Improved settings for accuracy
+    recognition.continuous = true;
+    recognition.interimResults = false; // Changed to false for better accuracy
+    recognition.maxAlternatives = 3; // Multiple alternatives
+    recognition.lang = 'en-US'; // Change to 'hi-IN' for Hindi
+    
+    // Auto-detect language
+    const hasHindi = /[\u0900-\u097F]/.test(questions[currentQ]);
+    if (hasHindi) {
+        recognition.lang = 'hi-IN';
+    }
+    
+    recognition.onstart = () => {
+        isRecording = true;
+        document.getElementById('startBtn').disabled = true;
+        document.getElementById('stopBtn').disabled = false;
+        document.getElementById('recordingIndicator').classList.add('active');
+    };
+    
+    recognition.onresult = (e) => {
+        const results = e.results[e.results.length - 1];
+        
+        // Get best match from alternatives
+        let bestMatch = '';
+        let bestConfidence = 0;
+        
+        for (let i = 0; i < results.length; i++) {
+            if (results[i].confidence > bestConfidence) {
+                bestConfidence = results[i].confidence;
+                bestMatch = results[i].transcript;
+            }
+        }
+        
+        const spoken = bestMatch.trim().toLowerCase();
+        const spokenWords = spoken.split(/\s+/);
+        
+        console.log('Heard:', spoken, 'Confidence:', bestConfidence);
+        
+        // Process each spoken word
+        spokenWords.forEach(sw => {
+            if (currentWord >= words.length) return;
+            
+            const expected = words[currentWord].toLowerCase()
+                .replace(/[^\w\s'-]/g, '') // Keep apostrophes and hyphens
+                .trim();
+            
+            const cleanSpoken = sw.replace(/[^\w\s'-]/g, '').trim();
+            
+            // Multiple matching algorithms
+            const similarity1 = levenshteinSimilarity(cleanSpoken, expected);
+            const similarity2 = soundexMatch(cleanSpoken, expected);
+            const similarity3 = jaroWinklerSimilarity(cleanSpoken, expected);
+            
+            // Weighted average
+            const finalSimilarity = (similarity1 * 0.5) + (similarity2 * 0.3) + (similarity3 * 0.2);
+            
+            const threshold = 0.65; // Adjusted threshold
+            const isCorrect = finalSimilarity > threshold || 
+                             cleanSpoken === expected ||
+                             expected.includes(cleanSpoken) ||
+                             cleanSpoken.includes(expected);
+            
+            console.log(`Word: ${expected} | Spoken: ${cleanSpoken} | Similarity: ${finalSimilarity.toFixed(2)} | Match: ${isCorrect}`);
+            
+            const el = document.querySelector(`[data-i="${currentWord}"]`);
+            
+            if (isCorrect) {
+                el.className = 'word correct';
+                correct++;
+                playSound('success');
+            } else {
+                el.className = 'word wrong';
+                wrong++;
+                playSound('error');
+            }
+            
+            currentWord++;
+            updateStats();
+            updateProgress();
+            
+            if (currentWord < words.length) {
+                const nextEl = document.querySelector(`[data-i="${currentWord}"]`);
+                if (nextEl) {
+                    nextEl.classList.add('current');
+                    nextEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+            } else {
+                showResult();
+            }
+        });
+    };
+    
+    recognition.onerror = (e) => {
+        console.error('Speech error:', e.error);
+        
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+            showToast('❌ Microphone permission denied!', 'danger');
+            stopReading();
+        } else if (e.error === 'no-speech') {
+            // Silently restart
+            if (isRecording && currentWord < words.length) {
+                setTimeout(() => {
+                    if (isRecording) recognition.start();
+                }, 100);
+            }
+        } else if (e.error === 'network') {
+            showToast('⚠️ Network error. Check internet connection.', 'warning');
+        }
+    };
+    
+    recognition.onend = () => {
+        if (isRecording && currentWord < words.length) {
+            // Auto-restart
+            setTimeout(() => {
+                if (isRecording) {
+                    try {
+                        recognition.start();
+                    } catch (e) {
+                        console.error('Restart error:', e);
+                    }
+                }
+            }, 100);
+        } else {
+            stopReading();
+        }
+    };
+    
+    try {
+        recognition.start();
+    } catch (e) {
+        console.error('Start error:', e);
+        showToast('❌ Microphone start error!', 'danger');
+    }
+}
+
+// Stop Recognition
+function stopReading() {
+    isRecording = false;
+    if (recognition) {
+        try {
+            recognition.stop();
+        } catch (e) {
+            console.error('Stop error:', e);
+        }
+    }
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('stopBtn').disabled = true;
+    document.getElementById('recordingIndicator').classList.remove('active');
+}
+
+// Reset Practice
+function resetReading() {
+    stopReading();
+    currentWord = 0;
+    correct = 0;
+    wrong = 0;
+    displayWords();
+    updateStats();
+    updateProgress();
+    document.getElementById('result').classList.add('hidden');
+}
+
+// Show Result
+function showResult() {
+    stopReading();
+    
+    const total = words.length;
+    const acc = total > 0 ? Math.round((correct / total) * 100) : 0;
+    
+    document.getElementById('rTotal').textContent = total;
+    document.getElementById('rCorrect').textContent = correct;
+    document.getElementById('rWrong').textContent = wrong;
+    document.getElementById('rAcc').textContent = acc + '%';
+    
+    document.getElementById('result').classList.remove('hidden');
+    
+    // Celebration for high scores
+    if (acc >= 90) {
+        playSound('celebration');
+        showToast('🎉 Excellent! 90%+ accuracy!', 'success');
+    } else if (acc >= 70) {
+        showToast('👏 Good job! Keep practicing!', 'success');
+    }
+}
+
+// Go Back
+function goBack() {
+    stopReading();
+    showPage(2);
+}
+
+// ============ SIMILARITY ALGORITHMS ============
+
+// 1. Levenshtein Distance
+function levenshteinSimilarity(s1, s2) {
+    const longer = s1.length > s2.length ? s1 : s2;
+    const shorter = s1.length > s2.length ? s2 : s1;
+    
+    if (longer.length === 0) return 1.0;
+    
+    const editDistance = getEditDistance(longer, shorter);
+    return (longer.length - editDistance) / longer.length;
+}
+
+function getEditDistance(s1, s2) {
+    s1 = s1.toLowerCase();
+    s2 = s2.toLowerCase();
+    
+    const costs = [];
+    for (let i = 0; i <= s1.length; i++) {
+        let lastValue = i;
+        for (let j = 0; j <= s2.length; j++) {
+            if (i === 0) {
+                costs[j] = j;
+            } else if (j > 0) {
+                let newValue = costs[j - 1];
+                if (s1.charAt(i - 1) !== s2.charAt(j - 1)) {
+                    newValue = Math.min(Math.min(newValue, lastValue), costs[j]) + 1;
+                }
+                costs[j - 1] = lastValue;
+                lastValue = newValue;
+            }
+        }
+        if (i > 0) costs[s2.length] = lastValue;
+    }
+    return costs[s2.length];
+}
+
+// 2. Soundex Algorithm (for pronunciation similarity)
+function soundexMatch(s1, s2) {
+    const soundex1 = soundex(s1);
+    const soundex2 = soundex(s2);
+    return soundex1 === soundex2 ? 1 : 0;
+}
+
+function soundex(s) {
+    const a = s.toLowerCase().split('');
+    const f = a.shift();
+    const r = a
+        .map(v => {
+            return 'bfpv'.includes(v) ? '1' :
+                   'cgjkqsxz'.includes(v) ? '2' :
+                   'dt'.includes(v) ? '3' :
+                   'l'.includes(v) ? '4' :
+                   'mn'.includes(v) ? '5' :
+                   'r'.includes(v) ? '6' :
+                   '';
+        })
+        .filter((v, i, arr) => i === 0 || v !== arr[i - 1])
+        .join('');
+    
+    return (f + r + '000').slice(0, 4).toUpperCase();
+}
+
+// 3. Jaro-Winkler Similarity
+function jaroWinklerSimilarity(s1, s2) {
+    if (s1 === s2) return 1;
+    
+    const len1 = s1.length;
+    const len2 = s2.length;
+    
+    const matchDistance = Math.floor(Math.max(len1, len2) / 2) - 1;
+    const s1Matches = new Array(len1).fill(false);
+    const s2Matches = new Array(len2).fill(false);
+    
+    let matches = 0;
+    let transpositions = 0;
+    
+    for (let i = 0; i < len1; i++) {
+        const start = Math.max(0, i - matchDistance);
+        const end = Math.min(i + matchDistance + 1, len2);
+        
+        for (let j = start; j < end; j++) {
+            if (s2Matches[j] || s1[i] !== s2[j]) continue;
+            s1Matches[i] = true;
+            s2Matches[j] = true;
+            matches++;
+            break;
+        }
+    }
+    
+    if (matches === 0) return 0;
+    
+    let k = 0;
+    for (let i = 0; i < len1; i++) {
+        if (!s1Matches[i]) continue;
+        while (!s2Matches[k]) k++;
+        if (s1[i] !== s2[k]) transpositions++;
+        k++;
+    }
+    
+    const jaro = (matches / len1 + matches / len2 + (matches - transpositions / 2) / matches) / 3;
+    
+    // Jaro-Winkler bonus for common prefix
+    let prefix = 0;
+    for (let i = 0; i < Math.min(len1, len2); i++) {
+        if (s1[i] === s2[i]) prefix++;
+        else break;
+    }
+    prefix = Math.min(4, prefix);
+    
+    return jaro + prefix * 0.1 * (1 - jaro);
+}
+
+// ============ UTILITY FUNCTIONS ============
+
+// Toast Notifications
+function showToast(message, type = 'info') {
+    const toast = document.createElement('div');
+    toast.style.cssText = `
+        position: fixed;
+        top: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: ${type === 'success' ? '#10b981' : type === 'danger' ? '#ef4444' : '#f59e0b'};
+        color: white;
+        padding: 16px 24px;
+        border-radius: 12px;
+        font-weight: 600;
+        z-index: 9999;
+        box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+        animation: slideDown 0.3s ease-out;
+    `;
+    toast.textContent = message;
+    document.body.appendChild(toast);
+    
+    setTimeout(() => {
+        toast.style.animation = 'slideUp 0.3s ease-out';
+        setTimeout(() => toast.remove(), 300);
+    }, 3000);
+}
+
+// Sound Effects
+function playSound(type) {
+    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const oscillator = audioContext.createOscillator();
+    const gainNode = audioContext.createGain();
+    
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
+    
+    if (type === 'success') {
+        oscillator.frequency.value = 800;
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.1);
+    } else if (type === 'error') {
+        oscillator.frequency.value = 200;
+        oscillator.type = 'sawtooth';
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.15);
+    } else if (type === 'celebration') {
+        oscillator.frequency.value = 1000;
+        oscillator.type = 'sine';
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.3);
+    }
+    
+    oscillator.start(audioContext.currentTime);
+    oscillator.stop(audioContext.currentTime + 0.3);
+}
+
+// Prevent accidental back
+window.addEventListener('beforeunload', (e) => {
+    if (isRecording) {
+        e.preventDefault();
+        e.returnValue = '';
+    }
+});
